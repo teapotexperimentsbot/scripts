@@ -1,0 +1,138 @@
+#!/bin/bash
+# tinify — local TinyJPG/TinyPNG replacement
+# Uses mozjpeg (JPEG) and pngquant+oxipng (PNG)
+# Usage: tinify <file|folder> [--quality 80] [--output dir] [--replace]
+
+set -euo pipefail
+
+MOZJPEG="/opt/homebrew/opt/mozjpeg/bin/cjpeg"
+DJPEG="/opt/homebrew/opt/mozjpeg/bin/djpeg"
+QUALITY=80
+OUTPUT=""
+REPLACE=false
+INPUTS=()
+
+# Parse args
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -q|--quality) QUALITY="$2"; shift 2 ;;
+    -o|--output) OUTPUT="$2"; shift 2 ;;
+    -r|--replace) REPLACE=true; shift ;;
+    -h|--help)
+      echo "tinify — local image compressor (like TinyJPG/TinyPNG)"
+      echo ""
+      echo "Usage: tinify <files/folders...> [options]"
+      echo ""
+      echo "Options:"
+      echo "  -q, --quality N    JPEG quality 0-100 (default: 80)"
+      echo "  -o, --output DIR   Output directory (default: same dir with _tiny suffix)"
+      echo "  -r, --replace      Replace originals in-place"
+      echo "  -h, --help         Show this help"
+      echo ""
+      echo "Examples:"
+      echo "  tinify photo.jpg                    → photo_tiny.jpg"
+      echo "  tinify *.png --quality 90           → *_tiny.png"
+      echo "  tinify images/ --output compressed/ → compressed/*.jpg/png"
+      echo "  tinify photo.jpg --replace          → overwrites photo.jpg"
+      exit 0
+      ;;
+    *) INPUTS+=("$1"); shift ;;
+  esac
+done
+
+if [[ ${#INPUTS[@]} -eq 0 ]]; then
+  echo "Usage: tinify <files/folders...> [--quality N] [--output DIR] [--replace]"
+  echo "Run 'tinify --help' for more info."
+  exit 1
+fi
+
+# Collect all image files
+FILES=()
+for input in "${INPUTS[@]}"; do
+  if [[ -d "$input" ]]; then
+    while IFS= read -r -d '' f; do
+      FILES+=("$f")
+    done < <(find "$input" -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) -print0 | sort -z)
+  elif [[ -f "$input" ]]; then
+    FILES+=("$input")
+  else
+    echo "⚠️  Not found: $input"
+  fi
+done
+
+if [[ ${#FILES[@]} -eq 0 ]]; then
+  echo "No image files found."
+  exit 1
+fi
+
+total_before=0
+total_after=0
+count=0
+
+for file in "${FILES[@]}"; do
+  ext="${file##*.}"
+  ext_lower=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
+  basename="${file%.*}"
+  dir=$(dirname "$file")
+  name=$(basename "$basename")
+
+  # Determine output path
+  if [[ -n "$OUTPUT" ]]; then
+    mkdir -p "$OUTPUT"
+    outfile="$OUTPUT/${name}.${ext}"
+  elif [[ "$REPLACE" == true ]]; then
+    outfile="$file"
+  else
+    outfile="${dir}/${name}_tiny.${ext}"
+  fi
+
+  before=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null)
+
+  case "$ext_lower" in
+    jpg|jpeg)
+      # mozjpeg: decompress then recompress with optimized encoding
+      tmpfile=$(mktemp /tmp/tinify.XXXXXX.jpg)
+      "$DJPEG" "$file" | "$MOZJPEG" -quality "$QUALITY" -optimize -progressive -outfile "$tmpfile" 2>/dev/null
+      mv "$tmpfile" "$outfile"
+      ;;
+    png)
+      # pngquant (lossy) then oxipng (lossless optimization)
+      tmpfile=$(mktemp /tmp/tinify.XXXXXX.png)
+      pngquant --quality=65-"$QUALITY" --speed 1 --force --output "$tmpfile" "$file" 2>/dev/null || cp "$file" "$tmpfile"
+      oxipng -o 4 -q "$tmpfile" 2>/dev/null
+      mv "$tmpfile" "$outfile"
+      ;;
+    *)
+      echo "⏭️  Skipping unsupported: $file"
+      continue
+      ;;
+  esac
+
+  after=$(stat -f%z "$outfile" 2>/dev/null || stat -c%s "$outfile" 2>/dev/null)
+  saved=$((before - after))
+  if [[ $before -gt 0 ]]; then
+    pct=$((saved * 100 / before))
+  else
+    pct=0
+  fi
+
+  total_before=$((total_before + before))
+  total_after=$((total_after + after))
+  count=$((count + 1))
+
+  before_kb=$(echo "scale=1; $before / 1024" | bc)
+  after_kb=$(echo "scale=1; $after / 1024" | bc)
+  echo "✅ ${file##*/} → ${outfile##*/}  ${before_kb}KB → ${after_kb}KB  (-${pct}%)"
+done
+
+echo ""
+total_saved=$((total_before - total_after))
+if [[ $total_before -gt 0 ]]; then
+  total_pct=$((total_saved * 100 / total_before))
+else
+  total_pct=0
+fi
+tb=$(echo "scale=1; $total_before / 1024" | bc)
+ta=$(echo "scale=1; $total_after / 1024" | bc)
+ts=$(echo "scale=1; $total_saved / 1024" | bc)
+echo "📦 ${count} files: ${tb}KB → ${ta}KB — saved ${ts}KB (-${total_pct}%)"
